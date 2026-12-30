@@ -1,0 +1,56 @@
+# Compiled programs
+/cpu/tsunami
+/cuda/tsunami
+*.o
+*.obj
+*.a
+*.so
+*.out
+*.exe
+build/
+
+# CUDA intermediate files (nvcc --keep)
+*.ii
+*.cubin
+*.fatbin
+*.ptx
+*.cudafe*
+*.gpu
+*.stub.c
+*_dlink.*
+
+# Profiler reports
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Raw downloads (too big for git)
+/GEBCO_2026/
+/DARTBuoyData/
+*.nc
+
+# Made by prepare_data.py
+/data/
+
+# PDFs
+*.pdf
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# Logs and secrets
+*.log
+.env
