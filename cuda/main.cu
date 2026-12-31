@@ -4,19 +4,27 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
+
 
 constexpr float g{9.81f}; //Gravity
-constexpr float cellDiff{1850.0f}; // THe difference in meters between the 2 cell centers
-constexpr double earthRadius{6371000.0}; //Meters
-constexpr double cflSafety{0.8}; //Use 80% of the largest stable time step
-constexpr float simulatedSeconds{3600.0f}; //How much time after the earthquake to simulate
-
+constexpr float CELL_DIFF{1850.0f}; // THe difference in meters between the 2 cell centers
+constexpr double EARTH_RADIUS{6'371'000.0}; //Meters
+constexpr double CFL_SAFETY{0.8}; //Use 80% of the largest stable time step
+constexpr float SIMULATED_SECONDS{10'800.0f}; //How much time after the earthquake to simulate
+constexpr float BUOY_SAMPLE_SECONDS{30.0f}; //About how often to record eta at the buoys
+constexpr float SHAKING_SECONDS{1200.0f}; //Skip buoy readings before this, the earthquake itself shakes the sensors
 //Picks the time step in seconds. Runs once on the CPU, before the time loop
 //dt <= 1 / (sqrt(g * h) * sqrt(1/dx^2 + 1/dy^2)), checked for every cell
 //south and spacing are in degrees, straight from the file header
 float CalculateCFLCondition(const std::vector<float>& depth, int nx, int ny, double south, double spacing){
+
+    //Because dt isn't infinitely thin, we must use a CFL condition. 
+    //The CFL condition ensures that every cell in our depth and eta arrays gets visited
+    //Without it, cells could be skipped and give us a completely wrong simulation
+
     const double degToRad{std::acos(-1.0) / 180.0};
-    const double dy{earthRadius * spacing * degToRad}; //Same for every row
+    const double dy{EARTH_RADIUS * spacing * degToRad}; //Same for every row
     double smallestDt{std::numeric_limits<double>::infinity()};
 
     for (int row = 0; row < ny; ++row){
@@ -33,7 +41,100 @@ float CalculateCFLCondition(const std::vector<float>& depth, int nx, int ny, dou
         smallestDt = std::min(smallestDt, dt);
     }
 
-    return static_cast<float>(cflSafety * smallestDt);
+    return static_cast<float>(CFL_SAFETY * smallestDt);
+}
+
+
+//Finds which grid cell each buoy is in, in the same order as the buoy file
+//west, south and spacing are in degrees, straight from the grid file header
+std::vector<size_t> FindBuoyCells(const std::string& path, int nx, int ny, double west, double south, double spacing){
+
+    std::vector<size_t> buoyCells;
+
+    std::ifstream file(path);
+    if (!file){
+        std::cerr << "Could Not Find Buoy File\n";
+        return buoyCells;
+    }
+
+    int stationNumber, count;
+    double lat, lon;
+    while (file >> stationNumber >> lat >> lon >> count){
+        int col{static_cast<int>(std::floor((lon - west) / spacing))};
+        int row{static_cast<int>(std::floor((lat - south) / spacing))};
+        if (col < 0 || col >= nx || row < 0 || row >= ny){
+            std::cerr << "Buoy " << stationNumber << " is outside the grid\n";
+            return {};
+        }
+        buoyCells.push_back(static_cast<size_t>(row) * nx + col);
+
+        //Skip this buoy's readings to get to the next buoy
+        float seconds, height;
+        for (int i = 0; i < count; ++i) file >> seconds >> height;
+    }
+
+    return buoyCells;
+}
+
+//Returns the maximum difference in meters between simulated eta and the buoy text file in path, or -1 if it fails
+//simulated[buoy][sample] is eta at that buoy, sample 0 is the starting wave and they are sampleSeconds apart
+float BuoysComparisonFunction(const std::vector<std::vector<float>>& simulated, float sampleSeconds, const std::string& path){
+
+    //Load File
+    std::ifstream file(path);
+    if (!file){
+        std::cerr << "Could Not Find Buoy File\n";
+        return -1;
+    }
+
+    //file params (first line of each buoy)
+    int stationNumber, count;
+    float lat, lon;
+    float maxDifference{-1}; //Stays -1 if there was nothing to compare
+
+    //Iterate through BUOYS FILE
+    for (size_t buoy = 0; buoy < simulated.size() && file >> stationNumber >> lat >> lon >> count; ++buoy){
+        const std::vector<float>& wave{simulated[buoy]};
+
+        int compared{0};
+        float buoyDifference{0};
+        float simulatedPeak{0}, simulatedPeakTime{0};
+        float recordedPeak{0}, recordedPeakTime{0};
+
+        for (int i = 0; i < count; ++i){
+            float seconds, height;
+            file >> seconds >> height;
+            if (seconds < SHAKING_SECONDS) continue;
+
+            //The reading falls between two samples, so draw a straight line between them
+            size_t sample{static_cast<size_t>(seconds / sampleSeconds)};
+            if (sample + 1 >= wave.size()) continue; //Past the end of the simulation
+            float fraction{seconds / sampleSeconds - sample};
+            float simulatedHeight{wave[sample] + fraction * (wave[sample + 1] - wave[sample])};
+
+            buoyDifference = std::max(buoyDifference, std::abs(simulatedHeight - height));
+            if (simulatedHeight > simulatedPeak){
+                simulatedPeak = simulatedHeight;
+                simulatedPeakTime = seconds;
+            }
+            if (height > recordedPeak){
+                recordedPeak = height;
+                recordedPeakTime = seconds;
+            }
+            ++compared;
+        }
+
+        if (compared == 0){
+            std::cout << "Buoy " << stationNumber << ": no readings to compare\n";
+            continue;
+        }
+        std::cout << "Buoy " << stationNumber << ": max difference " << buoyDifference
+                  << " m, simulated peak " << simulatedPeak << " m at " << simulatedPeakTime
+                  << " s, recorded peak " << recordedPeak << " m at " << recordedPeakTime << " s\n";
+        maxDifference = std::max(maxDifference, buoyDifference);
+    }
+
+    return maxDifference;
 }
 
 //Equations we need to solve:
@@ -59,14 +160,12 @@ float CalculateCFLCondition(const std::vector<float>& depth, int nx, int ny, dou
 
 //Pass 1: update eta from the flow in and out of each cell
 __global__
-void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, int ny, float dt){
+void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, int ny, float dt, double south, double spacing){
 
     unsigned int col{blockDim.x * blockIdx.x + threadIdx.x}; //might have to adjust for longitude
     unsigned int row{blockDim.y * blockIdx.y + threadIdx.y}; //might have to adjust for latitude
 
     if (col < nx && row < ny){
-        float dx{cellDiff}; //the east and west faces are one cell apart
-        float dy{cellDiff}; //the north and south faces are one cell apart
 
         //A cell's west face is its west neighbor's east face, same idea for south
         //Nothing flows in through the west and south edges of the map
@@ -75,10 +174,21 @@ void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, i
         float N_north{N[row * nx + col]};
         float N_south{0};
 
+        //boundary conditions
         if (col > 0) M_west = M[row * nx + col - 1];
         if (row > 0) N_south = N[(row - 1) * nx + col];
 
-        eta[row * nx + col] -= dt * ((M_east - M_west) / dx + (N_north - N_south) / dy);
+
+        //eta equation for a round earth instead of the previous commit's flat earth
+        const double degToRad{std::acos(-1.0) / 180.0};
+        double latitude{(south + (row + 0.5) * spacing) * degToRad};
+        double latNorth{(south + (row + 1) * spacing) * degToRad};
+        double latSouth{(south + row * spacing) * degToRad};
+        const double dLat{spacing * degToRad}; //change in latitude
+        const double dLong{dLat}; //change in longitude
+
+        //Conservation of water is given by eta
+        eta[row * nx + col] -= dt / (EARTH_RADIUS * std::cos(latitude)) * (((M_east - M_west) / dLong) - ((N_south * std::cos(latSouth) - N_north * std::cos(latNorth)) / dLat));
     }
 
 }
@@ -86,17 +196,25 @@ void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, i
 //Pass 2: update M and N from the new eta on either side of each face
 //Has to run after pass 1 has finished for the whole grid
 __global__
-void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N, int nx, int ny, float dt){
+void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N, int nx, int ny, float dt, float south, float spacing){
 
     unsigned int col{blockDim.x * blockIdx.x + threadIdx.x};
     unsigned int row{blockDim.y * blockIdx.y + threadIdx.y};
 
     if (col < nx && row < ny){
-        float dx{cellDiff}; //one cell apart when finding M
-        float dy{cellDiff}; //one cell apart when finding N
+        float dx{CELL_DIFF}; //one cell apart when finding M
+        float dy{CELL_DIFF}; //one cell apart when finding N
+
 
         float h_center{depth[row * nx + col]};
         float eta_center{eta[row * nx + col]};
+
+
+        //Calculate the latitutde, as well as the change in latitude and change in longitude
+        const double degToRad{std::acos(-1.0) / 180.0};
+        double latitude{(south + (row + 0.5) * spacing) * degToRad};
+        const double dLat{spacing * degToRad}; //change in latitude
+        const double dLong{dLat}; //change in longitude
 
         //M and N start at 0 and are only changed on faces with water on both sides
         //So coastlines and the edges of the map act like walls and reflect the wave
@@ -104,7 +222,7 @@ void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N
             float h_east{depth[row * nx + col + 1]};
             if (h_center > 0 && h_east > 0){
                 float east_face{(h_center + h_east) / 2};
-                M[row * nx + col] -= dt * g * east_face * (eta[row * nx + col + 1] - eta_center) / dx;
+                M[row * nx + col] -= dt * g * east_face * (eta[row * nx + col + 1] - eta_center) / (EARTH_RADIUS * (std::cos(latitude)) * dLong);
             }
         }
 
@@ -112,15 +230,17 @@ void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N
             float h_north{depth[(row + 1) * nx + col]};
             if (h_center > 0 && h_north > 0){
                 float north_face{(h_center + h_north) / 2};
-                N[row * nx + col] -= dt * g * north_face * (eta[(row + 1) * nx + col] - eta_center) / dy;
+                N[row * nx + col] -= dt * g * north_face *  (eta[(row + 1) * nx + col] - eta_center) / (EARTH_RADIUS * dLat);
             }
         }
+
     }
 
 }
 
 
-int main(){
+int main(int argc, char* argv[]){
+
 
     //Open Pacific 1 Minute in Binary mode
     std::ifstream file("../data/pacific_1min.bin", std::ios::binary);
@@ -179,11 +299,28 @@ int main(){
     dim3 gridSize((nx + blockSize.x - 1) / blockSize.x,
                   (ny + blockSize.y - 1) / blockSize.y);
     
+    //Record eta at each buoy as the simulation runs, starting with the starting wave
+    const std::string buoyPath{"../data/buoys.txt"};
+    const std::vector<size_t> buoyCells{FindBuoyCells(buoyPath, nx, ny, origin[0], origin[1], origin[2])};
+    if (buoyCells.empty()) return 1;
+    std::vector<std::vector<float>> simulated(buoyCells.size());
+    for (size_t buoy = 0; buoy < buoyCells.size(); ++buoy) simulated[buoy].push_back(eta[buoyCells[buoy]]);
+    const int stepsPerSample{std::max(1, static_cast<int>(BUOY_SAMPLE_SECONDS / dt))};
+
     //Kernels on the same stream run in order, so each pass sees the finished results of the last one
-    const int steps{static_cast<int>(std::ceil(simulatedSeconds / dt))};
+    const int steps{static_cast<int>(std::ceil(SIMULATED_SECONDS / dt))};
     for (int step = 0; step < steps; ++step){
-        WaveCalculationKernel<<<gridSize, blockSize>>>(eta_d, M_d, N_d, nx, ny, dt);
-        WaveMomentumKernel<<<gridSize, blockSize>>>(depth_d, eta_d, M_d, N_d, nx, ny, dt);
+        WaveCalculationKernel<<<gridSize, blockSize>>>(eta_d, M_d, N_d, nx, ny, dt, origin[1], origin[2]);
+        WaveMomentumKernel<<<gridSize, blockSize>>>(depth_d, eta_d, M_d, N_d, nx, ny, dt, origin[1], origin[2]);
+
+        //Only copies one float per buoy, the whole grid stays on the GPU
+        if ((step + 1) % stepsPerSample == 0){
+            for (size_t buoy = 0; buoy < buoyCells.size(); ++buoy){
+                float height{0};
+                cudaMemcpy(&height, eta_d + buoyCells[buoy], sizeof(float), cudaMemcpyDeviceToHost);
+                simulated[buoy].push_back(height);
+            }
+        }
     }
 
     //Launch errors show up right away, errors inside the kernel only after a sync
@@ -199,6 +336,11 @@ int main(){
     const auto range{std::minmax_element(eta.begin(), eta.end())};
     std::cout << "Simulated " << steps * dt << " s in " << steps << " steps, wave is "
               << *range.first << " to " << *range.second << " m\n";
+
+    //Compare with the real recordings
+    const float maxDifference{BuoysComparisonFunction(simulated, stepsPerSample * dt, buoyPath)};
+    if (maxDifference < 0) std::cerr << "Could Not Compare With The Buoys\n";
+    else std::cout << "Max difference across all buoys: " << maxDifference << " m\n";
 
     cudaFree(depth_d);
     cudaFree(eta_d);

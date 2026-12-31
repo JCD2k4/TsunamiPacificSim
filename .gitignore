@@ -21,6 +21,7 @@ build/
 
 # Profiler reports
 *.nsys-rep
+*.ncu-rep*
 *.qdrep
 *.sqlite
 
