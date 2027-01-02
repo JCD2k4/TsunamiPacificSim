@@ -24,6 +24,10 @@ build/
 *.ncu-rep*
 *.qdrep
 *.sqlite
+/cuda/profiles/
+
+# Text notes and run outputs
+*.txt
 
 # Python
 .venv/

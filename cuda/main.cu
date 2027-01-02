@@ -9,8 +9,8 @@
 
 constexpr float g{9.81f}; //Gravity
 constexpr float CELL_DIFF{1850.0f}; // THe difference in meters between the 2 cell centers
-constexpr double EARTH_RADIUS{6'371'000.0}; //Meters
-constexpr double CFL_SAFETY{0.8}; //Use 80% of the largest stable time step
+constexpr float EARTH_RADIUS{6'371'000.0}; //Meters
+constexpr float CFL_SAFETY{0.8}; //Use 80% of the largest stable time step
 constexpr float SIMULATED_SECONDS{10'800.0f}; //How much time after the earthquake to simulate
 constexpr float BUOY_SAMPLE_SECONDS{30.0f}; //About how often to record eta at the buoys
 constexpr float SHAKING_SECONDS{1200.0f}; //Skip buoy readings before this, the earthquake itself shakes the sensors
@@ -160,7 +160,7 @@ float BuoysComparisonFunction(const std::vector<std::vector<float>>& simulated, 
 
 //Pass 1: update eta from the flow in and out of each cell
 __global__
-void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, int ny, float dt, double south, double spacing){
+void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, int ny, float dt, float south, float spacing){
 
     unsigned int col{blockDim.x * blockIdx.x + threadIdx.x}; //might have to adjust for longitude
     unsigned int row{blockDim.y * blockIdx.y + threadIdx.y}; //might have to adjust for latitude
@@ -170,9 +170,9 @@ void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, i
         //A cell's west face is its west neighbor's east face, same idea for south
         //Nothing flows in through the west and south edges of the map
         float M_east{M[row * nx + col]};
-        float M_west{0};
+        float M_west{0.0f};
         float N_north{N[row * nx + col]};
-        float N_south{0};
+        float N_south{0.0f};
 
         //boundary conditions
         if (col > 0) M_west = M[row * nx + col - 1];
@@ -180,15 +180,15 @@ void WaveCalculationKernel(float* eta, const float* M, const float* N, int nx, i
 
 
         //eta equation for a round earth instead of the previous commit's flat earth
-        const double degToRad{std::acos(-1.0) / 180.0};
-        double latitude{(south + (row + 0.5) * spacing) * degToRad};
-        double latNorth{(south + (row + 1) * spacing) * degToRad};
-        double latSouth{(south + row * spacing) * degToRad};
-        const double dLat{spacing * degToRad}; //change in latitude
-        const double dLong{dLat}; //change in longitude
+        const float degToRad{acosf(-1.0f) / 180.0f};
+        float latitude{(south + (row + 0.5f) * spacing) * degToRad};
+        float latNorth{(south + (row + 1) * spacing) * degToRad};
+        float latSouth{(south + row * spacing) * degToRad};
+        const float dLat{spacing * degToRad}; //change in latitude
+        const float dLong{dLat}; //change in longitude
 
         //Conservation of water is given by eta
-        eta[row * nx + col] -= dt / (EARTH_RADIUS * std::cos(latitude)) * (((M_east - M_west) / dLong) - ((N_south * std::cos(latSouth) - N_north * std::cos(latNorth)) / dLat));
+        eta[row * nx + col] -= dt / (EARTH_RADIUS * cosf(latitude)) * (((M_east - M_west) / dLong) - ((N_south * cosf(latSouth) - N_north * cosf(latNorth)) / dLat));
     }
 
 }
@@ -202,8 +202,6 @@ void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N
     unsigned int row{blockDim.y * blockIdx.y + threadIdx.y};
 
     if (col < nx && row < ny){
-        float dx{CELL_DIFF}; //one cell apart when finding M
-        float dy{CELL_DIFF}; //one cell apart when finding N
 
 
         float h_center{depth[row * nx + col]};
@@ -211,10 +209,13 @@ void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N
 
 
         //Calculate the latitutde, as well as the change in latitude and change in longitude
-        const double degToRad{std::acos(-1.0) / 180.0};
-        double latitude{(south + (row + 0.5) * spacing) * degToRad};
-        const double dLat{spacing * degToRad}; //change in latitude
-        const double dLong{dLat}; //change in longitude
+        //Optimization note: I don't believe the grid's granularity justifies using doubles
+        //Performance is piss poor due to not abusing the RTX 5070 FP32 hardware
+
+        const float degToRad{acosf(-1.0f) / 180.0f};
+        float latitude{(south + (row + 0.5f) * spacing) * degToRad};
+        const float dLat{spacing * degToRad}; //change in latitude
+        const float dLong{dLat}; //change in longitude
 
         //M and N start at 0 and are only changed on faces with water on both sides
         //So coastlines and the edges of the map act like walls and reflect the wave
@@ -222,7 +223,7 @@ void WaveMomentumKernel(const float* depth, const float* eta, float* M, float* N
             float h_east{depth[row * nx + col + 1]};
             if (h_center > 0 && h_east > 0){
                 float east_face{(h_center + h_east) / 2};
-                M[row * nx + col] -= dt * g * east_face * (eta[row * nx + col + 1] - eta_center) / (EARTH_RADIUS * (std::cos(latitude)) * dLong);
+                M[row * nx + col] -= dt * g * east_face * (eta[row * nx + col + 1] - eta_center) / (EARTH_RADIUS * (cos(latitude)) * dLong);
             }
         }
 
